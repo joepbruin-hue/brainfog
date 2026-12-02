@@ -303,7 +303,7 @@ if ($mode -eq "workspace") {
             }
 
             # Check path-like inline references
-            if ($span -match "://" -or $span -match "[\*\?<>\{\}\s]" -or $span.StartsWith("/") -or $span -match "(?i)(^|/)path/to/" -or $span -match "(?i)^example/") {
+            if ($span -match "://" -or $span -match "[\*\?<>\{\}\$\s]" -or $span.StartsWith("/") -or $span -match "(?i)(^|/)path/to/" -or $span -match "(?i)^example/") {
                 continue
             }
             $cleanPath = $span -replace ":L?\d+(-\d+)?$", ""
@@ -349,7 +349,11 @@ if ($mode -eq "security") {
     $rxSecrets       = "\b(sk-ant-[a-zA-Z0-9_-]{12,}|sk-proj-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[a-zA-Z0-9-]{12,})\b"
 
     $allFiles = Get-ChildItem -LiteralPath $targetRoot -Recurse -File -Force | Where-Object {
-        $_.FullName -notmatch "[\\/]\.git[\\/]" -and $scanExts -contains $_.Extension.ToLowerInvariant()
+        $_.FullName -notmatch "[\\/]\.git[\\/]" -and (
+            $scanExts -contains $_.Extension.ToLowerInvariant() -or
+            $_.Name -in @(".cursorrules", ".windsurfrules", ".clinerules") -or
+            ($_.DirectoryName -match "[\\/]hooks$" -and $_.Extension -ne ".json")
+        )
     }
 
     foreach ($f in $allFiles) {
@@ -539,15 +543,15 @@ if ($mode -eq "pack") {
         if ($hasRules -and $hasHooks) {
             Add-PackFinding "error" "cursor" ".cursor-plugin/plugin.json" "Declaring both 'rules' and 'hooks' risks double-injecting instructions in Cursor"
         }
-        if ($hasRules -and -not (Test-Path -LiteralPath (Join-Path $targetRoot $cursorObj.rules))) {
+        if ($hasRules -and -not [string]::IsNullOrWhiteSpace([string]$cursorObj.rules) -and -not (Test-Path -LiteralPath (Join-Path $targetRoot ([string]$cursorObj.rules)))) {
             Add-PackFinding "error" "cursor" ".cursor-plugin/plugin.json" "Declared rules path '$($cursorObj.rules)' does not exist"
         }
-        if (($cursorObj.PSObject.Properties.Name -contains "skills") -and -not (Test-Path -LiteralPath (Join-Path $targetRoot $cursorObj.skills))) {
+        if (($cursorObj.PSObject.Properties.Name -contains "skills") -and -not [string]::IsNullOrWhiteSpace([string]$cursorObj.skills) -and -not (Test-Path -LiteralPath (Join-Path $targetRoot ([string]$cursorObj.skills)))) {
             Add-PackFinding "error" "cursor" ".cursor-plugin/plugin.json" "Declared skills path '$($cursorObj.skills)' does not exist"
         }
     }
 
-    # 5. Gemini CLI & Copilot CLI manifests
+    # 5. Gemini CLI, Copilot CLI, and hooks/*.json manifests
     $gemObj = Read-JsonSafe "gemini-extension.json" "gemini-cli"
     if ($gemObj -and ($gemObj.PSObject.Properties.Name -contains "contextFileName") -and $gemObj.contextFileName) {
         if (-not (Test-Path -LiteralPath (Join-Path $targetRoot $gemObj.contextFileName) -PathType Leaf)) {
@@ -556,6 +560,20 @@ if ($mode -eq "pack") {
     }
     $null = Read-JsonSafe ".github/plugin/plugin.json" "copilot-cli"
     $null = Read-JsonSafe ".github/plugin/marketplace.json" "copilot-cli"
+
+    $hooksDir = Join-Path $targetRoot "hooks"
+    if (Test-Path -LiteralPath $hooksDir -PathType Container) {
+        Get-ChildItem -LiteralPath $hooksDir -Filter "*.json" -File | ForEach-Object {
+            $hRel = Get-RelPath $targetRoot $_.FullName
+            $hObj = Read-JsonSafe $hRel "all"
+            if ($hObj) {
+                $hRaw = [System.IO.File]::ReadAllText($_.FullName, [System.Text.Encoding]::UTF8)
+                if ($hRaw -match '\.sh["\s]') {
+                    Add-PackFinding "warning" "claude-code" $hRel "Referencing .sh directly in hook command breaks Claude Code Windows auto-bash handling"
+                }
+            }
+        }
+    }
 
     # 6. Cross-manifest version sync
     if ($versions.Count -gt 1) {

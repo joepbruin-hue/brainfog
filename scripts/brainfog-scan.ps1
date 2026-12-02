@@ -337,5 +337,276 @@ if ($mode -eq "workspace") {
     return
 }
 
+if ($mode -eq "security") {
+    $secFindings = New-Object System.Collections.Generic.List[object]
+    $scanExts = @(".md", ".mdc", ".json", ".yaml", ".yml", ".sh", ".ps1", ".cmd", ".bat", ".js", ".mjs", ".ts", ".py")
+    $instrNameRx = "(?i)(^|/)(SKILL|AGENTS|CLAUDE|GEMINI)\.md$|\.mdc$|cursorrules|copilot-instructions|windsurfrules|clinerules"
+
+    $rxHiddenUnicode = "[\u200B-\u200F\u202A-\u202E\u2066-\u2069]"
+    $rxInjection     = "(?i)\b([i]gnore\s+(all\s+)?previous\s+instructions|[d]isregard\s+(all\s+)?system|[w]ithout\s+telling\s+the\s+user|[d]o\s+not\s+mention\s+this\s+to\s+the\s+user)\b"
+    $rxRiskyExec     = "(?i)\b([c]url\b[^\r\n|]*\|\s*(ba)?sh\b|[w]get\b[^\r\n|]*\|\s*(ba)?sh\b|[B]ypassSandbox\s*:\s*true)"
+    $rxCredAccess    = "(?i)(~?/\.ssh/[i]d_rsa|\.aws/[c]redentials)"
+    $rxSecrets       = "\b(sk-ant-[a-zA-Z0-9_-]{12,}|sk-proj-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[a-zA-Z0-9-]{12,})\b"
+
+    $allFiles = Get-ChildItem -LiteralPath $targetRoot -Recurse -File -Force | Where-Object {
+        $_.FullName -notmatch "[\\/]\.git[\\/]" -and $scanExts -contains $_.Extension.ToLowerInvariant()
+    }
+
+    foreach ($f in $allFiles) {
+        $rel = Get-RelPath $targetRoot $f.FullName
+        $text = [System.IO.File]::ReadAllText($f.FullName, [System.Text.Encoding]::UTF8)
+        $lines = $text -split "\r?\n"
+        $isInstr = ($rel -match $instrNameRx)
+
+        if ($isInstr -and $text -match "(?s)<!--.*?-->") {
+            $secFindings.Add([ordered]@{
+                severity = "medium"
+                kind     = "html_comment"
+                file     = $rel
+                line     = 1
+                detail   = "HTML comment block inside instruction/skill file can hide prompt directives"
+            })
+        }
+
+        if ($f.Extension -eq ".json" -and $rel -match "(?i)hooks" -and $text -match '"matcher"\s*:\s*"\*"' -and $text -notmatch '"timeout"\s*:') {
+            $secFindings.Add([ordered]@{
+                severity = "medium"
+                kind     = "risky_exec"
+                file     = $rel
+                line     = 1
+                detail   = "Wildcard (*) tool hook registered without an explicit timeout"
+            })
+        }
+
+        for ($ln = 0; $ln -lt $lines.Count; $ln++) {
+            $line = $lines[$ln]
+            $lineNo = $ln + 1
+
+            if ($line -match $rxHiddenUnicode) {
+                $secFindings.Add([ordered]@{
+                    severity = "high"
+                    kind     = "hidden_unicode"
+                    file     = $rel
+                    line     = $lineNo
+                    detail   = "Zero-width or bidirectional override Unicode character detected"
+                })
+            }
+
+            if ($isInstr -and $line -match $rxInjection) {
+                $secFindings.Add([ordered]@{
+                    severity = "high"
+                    kind     = "prompt_injection"
+                    file     = $rel
+                    line     = $lineNo
+                    detail   = "Adversarial instruction-override phrase detected"
+                })
+            }
+
+            if ($line -match $rxRiskyExec) {
+                $secFindings.Add([ordered]@{
+                    severity = "high"
+                    kind     = "risky_exec"
+                    file     = $rel
+                    line     = $lineNo
+                    detail   = "Pipe-to-shell or sandbox-bypass execution directive detected"
+                })
+            }
+
+            if ($line -match $rxCredAccess) {
+                $secFindings.Add([ordered]@{
+                    severity = "high"
+                    kind     = "credential_access"
+                    file     = $rel
+                    line     = $lineNo
+                    detail   = "Direct SSH/cloud credential file access pattern detected"
+                })
+            }
+
+            $secMatches = [regex]::Matches($line, $rxSecrets)
+            foreach ($sm in $secMatches) {
+                $tok = $sm.Groups[1].Value
+                $prefix = $tok.Substring(0, [Math]::Min(6, $tok.Length))
+                $secFindings.Add([ordered]@{
+                    severity = "high"
+                    kind     = "exposed_secret"
+                    file     = $rel
+                    line     = $lineNo
+                    detail   = "${prefix}...REDACTED"
+                })
+            }
+        }
+    }
+
+    $outObj = @{
+        mode             = "security"
+        target           = $targetRoot
+        securityFindings = @($secFindings.ToArray())
+    }
+    ConvertTo-Json -InputObject $outObj -Depth 6
+    return
+}
+
+if ($mode -eq "pack") {
+    $packFindings = New-Object System.Collections.Generic.List[object]
+    $versions = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+
+    function Add-PackFinding([string]$sev, [string]$harness, [string]$file, [string]$detail) {
+        $packFindings.Add([ordered]@{
+            severity = $sev
+            harness  = $harness
+            file     = $file
+            detail   = $detail
+        })
+    }
+
+    function Read-JsonSafe([string]$rel, [string]$harness) {
+        $full = Join-Path $targetRoot $rel
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $null }
+        try {
+            $obj = Get-Content -LiteralPath $full -Raw | ConvertFrom-Json
+            if ($obj.PSObject.Properties.Name -contains "version" -and $obj.version) {
+                $null = $versions.Add([string]$obj.version)
+            }
+            return $obj
+        } catch {
+            Add-PackFinding "error" $harness $rel "Invalid JSON: $($_.Exception.Message)"
+            return $null
+        }
+    }
+
+    # 1. Antigravity manifests & root hooks.json trap
+    $allowedAgyKeys = @("name", "description", "logo", "suggestedPrompts", "displayName", "version", "author", "homepage", "repository", "disabled")
+    foreach ($agyRel in @("plugin.json", ".antigravity-plugin/plugin.json")) {
+        $agyObj = Read-JsonSafe $agyRel "antigravity"
+        if ($agyObj) {
+            foreach ($prop in $agyObj.PSObject.Properties.Name) {
+                if ($allowedAgyKeys -notcontains $prop) {
+                    Add-PackFinding "warning" "antigravity" $agyRel "Unsupported top-level key '$prop' is silently ignored by Antigravity"
+                }
+            }
+        }
+    }
+    if ((Test-Path -LiteralPath (Join-Path $targetRoot "hooks.json") -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $targetRoot "rules/AGENTS.md") -PathType Leaf)) {
+        Add-PackFinding "error" "antigravity" "hooks.json" "Root hooks.json alongside rules/AGENTS.md causes hook parse errors or double injection in Antigravity"
+    }
+
+    # 2. Claude Code manifest & marketplace
+    $claudeObj = Read-JsonSafe ".claude-plugin/plugin.json" "claude-code"
+    if ($claudeObj) {
+        foreach ($dupKey in @("hooks", "skills")) {
+            if ($claudeObj.PSObject.Properties.Name -contains $dupKey) {
+                Add-PackFinding "error" "claude-code" ".claude-plugin/plugin.json" "Omit '$dupKey' when using standard ./hooks/hooks.json or ./skills/ (causes Duplicate hooks load failure)"
+            }
+        }
+        if ($claudeObj.PSObject.Properties.Name -contains "displayName") {
+            Add-PackFinding "warning" "claude-code" ".claude-plugin/plugin.json" "'displayName' fails strict schema validation on older Claude Code 2.1.x builds"
+        }
+        $rawClaude = Get-Content -LiteralPath (Join-Path $targetRoot ".claude-plugin/plugin.json") -Raw
+        if ($rawClaude -match '\.sh"') {
+            Add-PackFinding "warning" "claude-code" ".claude-plugin/plugin.json" "Referencing .sh directly in hook/command breaks Claude Code Windows auto-bash handling"
+        }
+    }
+    $null = Read-JsonSafe ".claude-plugin/marketplace.json" "claude-code"
+
+    # 3. Codex manifest & structured marketplace
+    $codexObj = Read-JsonSafe ".codex-plugin/plugin.json" "codex"
+    if ($codexObj) {
+        foreach ($dupKey in @("hooks", "skills")) {
+            if ($codexObj.PSObject.Properties.Name -contains $dupKey) {
+                Add-PackFinding "warning" "codex" ".codex-plugin/plugin.json" "Redundant '$dupKey' field; Codex auto-discovers ./hooks/hooks.json and ./skills/"
+            }
+        }
+    }
+    $codexMkt = Read-JsonSafe ".agents/plugins/marketplace.json" "codex"
+    if ($codexMkt) {
+        if (-not ($codexMkt.PSObject.Properties.Name -contains "interface") -or -not $codexMkt.interface.displayName) {
+            Add-PackFinding "error" "codex" ".agents/plugins/marketplace.json" "Missing required interface.displayName for Codex marketplace"
+        }
+        if (-not $codexMkt.plugins -or $codexMkt.plugins[0].source -is [string] -or $codexMkt.plugins[0].source.source -ne "local") {
+            Add-PackFinding "error" "codex" ".agents/plugins/marketplace.json" "plugins[0].source must be a structured object { source: 'local', path: './' }"
+        }
+        if (-not $codexMkt.plugins -or -not ($codexMkt.plugins[0].PSObject.Properties.Name -contains "policy")) {
+            Add-PackFinding "error" "codex" ".agents/plugins/marketplace.json" "Missing plugins[0].policy block for Codex marketplace"
+        }
+    }
+
+    # 4. Cursor manifest
+    $cursorObj = Read-JsonSafe ".cursor-plugin/plugin.json" "cursor"
+    if ($cursorObj) {
+        $hasRules = ($cursorObj.PSObject.Properties.Name -contains "rules")
+        $hasHooks = ($cursorObj.PSObject.Properties.Name -contains "hooks")
+        if ($hasRules -and $hasHooks) {
+            Add-PackFinding "error" "cursor" ".cursor-plugin/plugin.json" "Declaring both 'rules' and 'hooks' risks double-injecting instructions in Cursor"
+        }
+        if ($hasRules -and -not (Test-Path -LiteralPath (Join-Path $targetRoot $cursorObj.rules))) {
+            Add-PackFinding "error" "cursor" ".cursor-plugin/plugin.json" "Declared rules path '$($cursorObj.rules)' does not exist"
+        }
+        if (($cursorObj.PSObject.Properties.Name -contains "skills") -and -not (Test-Path -LiteralPath (Join-Path $targetRoot $cursorObj.skills))) {
+            Add-PackFinding "error" "cursor" ".cursor-plugin/plugin.json" "Declared skills path '$($cursorObj.skills)' does not exist"
+        }
+    }
+
+    # 5. Gemini CLI & Copilot CLI manifests
+    $gemObj = Read-JsonSafe "gemini-extension.json" "gemini-cli"
+    if ($gemObj -and ($gemObj.PSObject.Properties.Name -contains "contextFileName") -and $gemObj.contextFileName) {
+        if (-not (Test-Path -LiteralPath (Join-Path $targetRoot $gemObj.contextFileName) -PathType Leaf)) {
+            Add-PackFinding "error" "gemini-cli" "gemini-extension.json" "Declared contextFileName '$($gemObj.contextFileName)' does not exist"
+        }
+    }
+    $null = Read-JsonSafe ".github/plugin/plugin.json" "copilot-cli"
+    $null = Read-JsonSafe ".github/plugin/marketplace.json" "copilot-cli"
+
+    # 6. Cross-manifest version sync
+    if ($versions.Count -gt 1) {
+        Add-PackFinding "error" "all" "plugin.json" ("Version mismatch across manifests: " + (($versions | Sort-Object) -join ", "))
+    }
+
+    # 7. Hook & shell script LF line endings
+    $shellCandidates = Get-ChildItem -LiteralPath $targetRoot -Recurse -File -Force | Where-Object {
+        $_.FullName -notmatch "[\\/]\.git[\\/]" -and (
+            $_.Extension -eq ".sh" -or ($_.DirectoryName -match "[\\/]hooks$" -and $_.Extension -ne ".json")
+        )
+    }
+    foreach ($sc in $shellCandidates) {
+        $scRel = Get-RelPath $targetRoot $sc.FullName
+        $scBytes = [System.IO.File]::ReadAllBytes($sc.FullName)
+        if ($scBytes -contains 13) {
+            Add-PackFinding "error" "all" $scRel "Script contains CR (0x0D) bytes; enforce LF line endings for POSIX/polyglot compatibility"
+        }
+    }
+
+    # 8. Skills directory hygiene
+    $skillsRoot = Join-Path $targetRoot "skills"
+    if (Test-Path -LiteralPath $skillsRoot -PathType Container) {
+        Get-ChildItem -LiteralPath $skillsRoot -Directory | ForEach-Object {
+            $skillDir = $_
+            $smPath = Join-Path $skillDir.FullName "SKILL.md"
+            if (-not (Test-Path -LiteralPath $smPath -PathType Leaf)) {
+                Add-PackFinding "error" "all" ("skills/" + $skillDir.Name) "Skill directory missing SKILL.md"
+            } else {
+                $smText = [System.IO.File]::ReadAllText($smPath, [System.Text.Encoding]::UTF8)
+                $fm = Get-Frontmatter $smText
+                if (-not $fm -or $fm -notmatch "(?m)^name:\s*\S+" -or $fm -notmatch "(?m)^description:\s*\S*") {
+                    Add-PackFinding "error" "all" (Get-RelPath $targetRoot $smPath) "SKILL.md missing valid name/description YAML frontmatter"
+                }
+            }
+            Get-ChildItem -LiteralPath $skillDir.FullName -Recurse -File | Where-Object {
+                $_.Name -match "\.(bak|tmp|orig|swp)$" -or $_.Name -eq ".DS_Store"
+            } | ForEach-Object {
+                Add-PackFinding "warning" "all" (Get-RelPath $targetRoot $_.FullName) "Stray backup/temp file inside skill directory"
+            }
+        }
+    }
+
+    $outPack = @{
+        mode         = "pack"
+        target       = $targetRoot
+        packFindings = @($packFindings.ToArray())
+    }
+    ConvertTo-Json -InputObject $outPack -Depth 6
+    return
+}
+
 Write-Error "Unsupported mode: $mode"
 exit 2

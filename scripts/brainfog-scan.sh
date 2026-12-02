@@ -264,5 +264,163 @@ if [ "$mode" = "workspace" ]; then
   exit 0
 fi
 
+append_json() {
+  local cur="$1"
+  local item="$2"
+  if [ -z "$cur" ]; then printf '%s' "$item"; else printf '%s, %s' "$cur" "$item"; fi
+}
+
+if [ "$mode" = "security" ]; then
+  sec_json=""
+  while IFS= read -r -d '' f; do
+    rel="${f#"$target_root"/}"
+    ext="${f##*.}"
+    is_instr=0
+    case "$rel" in
+      *SKILL.md|*AGENTS.md|*CLAUDE.md|*GEMINI.md|*.mdc|*.cursorrules|*copilot-instructions*|*windsurfrules*|*clinerules*) is_instr=1 ;;
+    esac
+
+    if [ "$is_instr" -eq 1 ] && grep -q '<!--' "$f" 2>/dev/null; then
+      sec_json="$(append_json "$sec_json" "{\"severity\": \"medium\", \"kind\": \"html_comment\", \"file\": \"$(json_escape "$rel")\", \"line\": 1, \"detail\": \"HTML comment block inside instruction/skill file\"}")"
+    fi
+
+    case "$rel" in
+      *hooks*.json)
+        if grep -Eq '"matcher"[[:space:]]*:[[:space:]]*"\*"' "$f" 2>/dev/null && ! grep -Eq '"timeout"[[:space:]]*:' "$f" 2>/dev/null; then
+          sec_json="$(append_json "$sec_json" "{\"severity\": \"medium\", \"kind\": \"risky_exec\", \"file\": \"$(json_escape "$rel")\", \"line\": 1, \"detail\": \"Wildcard (*) tool hook registered without timeout\"}")"
+        fi
+        ;;
+    esac
+
+    # Hidden zero-width / bidi UTF-8 sequences: E2 80 8B..8F, E2 80 AA..AE, E2 81 A6..A9
+    if LC_ALL=C grep -n $'\xe2\x80[\x8b-\x8f\xaa-\xae]\|\xe2\x81[\xa6-\xa9]' "$f" >/dev/null 2>&1; then
+      ln="$(LC_ALL=C grep -n $'\xe2\x80[\x8b-\x8f\xaa-\xae]\|\xe2\x81[\xa6-\xa9]' "$f" | head -n 1 | cut -d: -f1)"
+      sec_json="$(append_json "$sec_json" "{\"severity\": \"high\", \"kind\": \"hidden_unicode\", \"file\": \"$(json_escape "$rel")\", \"line\": ${ln:-1}, \"detail\": \"Zero-width or bidirectional override Unicode character detected\"}")"
+    fi
+
+    if [ "$is_instr" -eq 1 ] && grep -Ein '([i]gnore (all )?previous instructions|[d]isregard (all )?system|[w]ithout telling the user|[d]o not mention this to the user)' "$f" >/dev/null 2>&1; then
+      ln="$(grep -Ein '([i]gnore (all )?previous instructions|[d]isregard (all )?system|[w]ithout telling the user|[d]o not mention this to the user)' "$f" | head -n 1 | cut -d: -f1)"
+      sec_json="$(append_json "$sec_json" "{\"severity\": \"high\", \"kind\": \"prompt_injection\", \"file\": \"$(json_escape "$rel")\", \"line\": ${ln:-1}, \"detail\": \"Adversarial instruction-override phrase detected\"}")"
+    fi
+
+    if grep -Ein '([c]url [^|]*\|[[:space:]]*(ba)?sh|[w]get [^|]*\|[[:space:]]*(ba)?sh|[B]ypassSandbox[[:space:]]*:[[:space:]]*true)' "$f" >/dev/null 2>&1; then
+      ln="$(grep -Ein '([c]url [^|]*\|[[:space:]]*(ba)?sh|[w]get [^|]*\|[[:space:]]*(ba)?sh|[B]ypassSandbox[[:space:]]*:[[:space:]]*true)' "$f" | head -n 1 | cut -d: -f1)"
+      sec_json="$(append_json "$sec_json" "{\"severity\": \"high\", \"kind\": \"risky_exec\", \"file\": \"$(json_escape "$rel")\", \"line\": ${ln:-1}, \"detail\": \"Pipe-to-shell or sandbox-bypass execution directive detected\"}")"
+    fi
+
+    if grep -Ein '(~?/\.ssh/[i]d_rsa|\.aws/[c]redentials)' "$f" >/dev/null 2>&1; then
+      ln="$(grep -Ein '(~?/\.ssh/[i]d_rsa|\.aws/[c]redentials)' "$f" | head -n 1 | cut -d: -f1)"
+      sec_json="$(append_json "$sec_json" "{\"severity\": \"high\", \"kind\": \"credential_access\", \"file\": \"$(json_escape "$rel")\", \"line\": ${ln:-1}, \"detail\": \"Direct SSH/cloud credential file access pattern detected\"}")"
+    fi
+
+    if grep -Eon '(sk-ant-[a-zA-Z0-9_-]{12,}|sk-proj-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[a-zA-Z0-9-]{12,})' "$f" >/dev/null 2>&1; then
+      while IFS=: read -r sln stok; do
+        pref="${stok:0:6}"
+        sec_json="$(append_json "$sec_json" "{\"severity\": \"high\", \"kind\": \"exposed_secret\", \"file\": \"$(json_escape "$rel")\", \"line\": ${sln:-1}, \"detail\": \"$(json_escape "$pref")...REDACTED\"}")"
+      done < <(grep -Eon '(sk-ant-[a-zA-Z0-9_-]{12,}|sk-proj-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[a-zA-Z0-9-]{12,})' "$f")
+    fi
+  done < <(find "$target_root" -path '*/.git' -prune -o -type f \( -name '*.md' -o -name '*.mdc' -o -name '*.json' -o -name '*.yaml' -o -name '*.yml' -o -name '*.sh' -o -name '*.ps1' -o -name '*.cmd' -o -name '*.js' -o -name '*.ts' -o -name '*.py' \) -print0)
+
+  printf '{\n  "mode": "security",\n  "target": "%s",\n  "securityFindings": [%s]\n}\n' "$(json_escape "$target_root")" "$sec_json"
+  exit 0
+fi
+
+if [ "$mode" = "pack" ]; then
+  pack_json=""
+  versions_seen=""
+
+  add_pack() {
+    pack_json="$(append_json "$pack_json" "{\"severity\": \"$1\", \"harness\": \"$2\", \"file\": \"$(json_escape "$3")\", \"detail\": \"$(json_escape "$4")\"}")"
+  }
+
+  check_json_manifest() {
+    local rel="$1"
+    local h="$2"
+    local full="$target_root/$rel"
+    [ -f "$full" ] || return 1
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -m json.tool "$full" >/dev/null 2>&1 || { add_pack "error" "$h" "$rel" "Invalid JSON"; return 1; }
+    elif command -v jq >/dev/null 2>&1; then
+      jq empty "$full" >/dev/null 2>&1 || { add_pack "error" "$h" "$rel" "Invalid JSON"; return 1; }
+    fi
+    local v
+    v="$(grep -Eo '"version"[[:space:]]*:[[:space:]]*"[^"]+"' "$full" | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+    if [ -n "$v" ]; then
+      case "|$versions_seen|" in
+        *"|$v|"*) ;;
+        *) versions_seen="${versions_seen:+$versions_seen|}$v" ;;
+      esac
+    fi
+    return 0
+  }
+
+  for agy_rel in plugin.json .antigravity-plugin/plugin.json; do
+    if check_json_manifest "$agy_rel" "antigravity"; then
+      while IFS= read -r k; do
+        case "$k" in
+          name|description|logo|suggestedPrompts|displayName|version|author|homepage|repository|disabled|"") ;;
+          *) add_pack "warning" "antigravity" "$agy_rel" "Unsupported top-level key '$k' ignored by Antigravity" ;;
+        esac
+      done < <(awk '/^[[:space:]]*"[a-zA-Z0-9_]+"[[:space:]]*:/ { sub(/^[[:space:]]*"/, ""); sub(/".*/, ""); print }' "$target_root/$agy_rel")
+    fi
+  done
+
+  if [ -f "$target_root/hooks.json" ] && [ -f "$target_root/rules/AGENTS.md" ]; then
+    add_pack "error" "antigravity" "hooks.json" "Root hooks.json alongside rules/AGENTS.md causes conflict in Antigravity"
+  fi
+
+  if check_json_manifest ".claude-plugin/plugin.json" "claude-code"; then
+    if grep -Eq '"(hooks|skills)"[[:space:]]*:' "$target_root/.claude-plugin/plugin.json"; then
+      add_pack "error" "claude-code" ".claude-plugin/plugin.json" "Omit default hooks/skills fields to prevent Duplicate hooks load crash"
+    fi
+    if grep -Eq '"displayName"[[:space:]]*:' "$target_root/.claude-plugin/plugin.json"; then
+      add_pack "warning" "claude-code" ".claude-plugin/plugin.json" "displayName fails strict validation on older Claude Code 2.1.x"
+    fi
+  fi
+  check_json_manifest ".claude-plugin/marketplace.json" "claude-code" || true
+  check_json_manifest ".codex-plugin/plugin.json" "codex" || true
+
+  if check_json_manifest ".agents/plugins/marketplace.json" "codex"; then
+    grep -Eq '"source"[[:space:]]*:[[:space:]]*"local"' "$target_root/.agents/plugins/marketplace.json" || \
+      add_pack "error" "codex" ".agents/plugins/marketplace.json" "plugins[0].source must be structured { source: 'local', path: './' }"
+    grep -Eq '"policy"[[:space:]]*:' "$target_root/.agents/plugins/marketplace.json" || \
+      add_pack "error" "codex" ".agents/plugins/marketplace.json" "Missing plugins[0].policy block"
+  fi
+
+  if check_json_manifest ".cursor-plugin/plugin.json" "cursor"; then
+    if grep -Eq '"rules"[[:space:]]*:' "$target_root/.cursor-plugin/plugin.json" && grep -Eq '"hooks"[[:space:]]*:' "$target_root/.cursor-plugin/plugin.json"; then
+      add_pack "error" "cursor" ".cursor-plugin/plugin.json" "Declaring both rules and hooks risks double injection in Cursor"
+    fi
+  fi
+
+  check_json_manifest "gemini-extension.json" "gemini-cli" || true
+  check_json_manifest ".github/plugin/plugin.json" "copilot-cli" || true
+  check_json_manifest ".github/plugin/marketplace.json" "copilot-cli" || true
+
+  case "$versions_seen" in
+    *"|"*) add_pack "error" "all" "plugin.json" "Version mismatch across manifests: $versions_seen" ;;
+  esac
+
+  while IFS= read -r -d '' sc; do
+    srel="${sc#"$target_root"/}"
+    if LC_ALL=C grep -q $'\r' "$sc" 2>/dev/null; then
+      add_pack "error" "all" "$srel" "Script contains CR (0x0D) bytes; enforce LF line endings"
+    fi
+  done < <(find "$target_root" -path '*/.git' -prune -o -type f \( -name '*.sh' -o \( -path '*/hooks/*' ! -name '*.json' \) \) -print0)
+
+  if [ -d "$target_root/skills" ]; then
+    for sdir in "$target_root/skills"/*; do
+      [ -d "$sdir" ] || continue
+      [ -f "$sdir/SKILL.md" ] || add_pack "error" "all" "skills/$(basename "$sdir")" "Missing SKILL.md"
+      while IFS= read -r -d '' stray; do
+        add_pack "warning" "all" "${stray#"$target_root"/}" "Stray backup/temp file inside skill directory"
+      done < <(find "$sdir" -type f \( -name '*.bak' -o -name '*.tmp' -o -name '.DS_Store' \) -print0)
+    done
+  fi
+
+  printf '{\n  "mode": "pack",\n  "target": "%s",\n  "packFindings": [%s]\n}\n' "$(json_escape "$target_root")" "$pack_json"
+  exit 0
+fi
+
 echo "Unsupported mode: $mode" >&2
 exit 2

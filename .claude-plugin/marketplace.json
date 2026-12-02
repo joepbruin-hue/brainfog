@@ -1,0 +1,14 @@
+{
+  "name": "brainfog",
+  "owner": {
+    "name": "Joep Bruin",
+    "url": "https://github.com/joepbruin-hue"
+  },
+  "plugins": [
+    {
+      "name": "brainfog",
+      "source": "./",
+      "description": "Clear the brain fog out of your AI coding agent — find conflicting rules, wasted context tokens, dead paths, and sketchy skills."
+    }
+  ]
+}

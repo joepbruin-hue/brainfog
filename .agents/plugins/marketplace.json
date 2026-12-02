@@ -1,0 +1,20 @@
+{
+  "name": "brainfog",
+  "interface": {
+    "displayName": "Brainfog"
+  },
+  "plugins": [
+    {
+      "name": "brainfog",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

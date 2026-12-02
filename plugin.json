@@ -1,0 +1,18 @@
+{
+  "name": "brainfog",
+  "displayName": "Brainfog",
+  "version": "1.0.0",
+  "description": "Clear the brain fog out of your AI coding agent — diagnose conflicting rules, wasted context tokens, dead paths, and sketchy third-party skills.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Joep Bruin",
+    "url": "https://github.com/joepbruin-hue"
+  },
+  "homepage": "https://github.com/joepbruin-hue/brainfog",
+  "repository": "https://github.com/joepbruin-hue/brainfog",
+  "suggestedPrompts": [
+    "Run /brainfog to check why my agent is burning tokens or ignoring rules",
+    "Run /fog-vet on my workspace skills and MCP configs",
+    "Run /fog-sync to align AGENTS.md, CLAUDE.md, and Cursor rules without duplication"
+  ]
+}

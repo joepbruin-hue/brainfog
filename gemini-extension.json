@@ -1,0 +1,5 @@
+{
+  "name": "brainfog",
+  "description": "Zero-overhead diagnostic, cleanup, security quarantine, and sync skills for AI coding agent configs.",
+  "version": "1.0.0"
+}

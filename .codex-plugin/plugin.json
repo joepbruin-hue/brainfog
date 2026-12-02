@@ -1,0 +1,19 @@
+{
+  "name": "brainfog",
+  "version": "1.0.0",
+  "description": "Clear the brain fog out of your AI coding agent — find conflicting rules, wasted context tokens, dead paths, and sketchy skills.",
+  "author": {
+    "name": "Joep Bruin",
+    "url": "https://github.com/joepbruin-hue"
+  },
+  "homepage": "https://github.com/joepbruin-hue/brainfog",
+  "repository": "https://github.com/joepbruin-hue/brainfog",
+  "license": "MIT",
+  "keywords": [
+    "brainfog",
+    "agents-md",
+    "context-tokens",
+    "skill-security",
+    "skills"
+  ]
+}
